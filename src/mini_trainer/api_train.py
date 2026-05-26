@@ -4,7 +4,10 @@ import json
 import logging
 import os
 import subprocess
+from dataclasses import asdict
 from pathlib import Path
+
+import torch.distributed as dist
 
 from mini_trainer.training_types import TorchrunArgs, TrainingArgs
 
@@ -65,6 +68,34 @@ class StreamablePopen:
             self.process.kill()
 
 
+def _run_training_inline(train_args: TrainingArgs) -> None:
+    """Call ``mini_trainer.train.main()`` directly in the current process.
+
+    Used when ``torch.distributed`` is already initialised by an external
+    launcher (e.g. Ray Train ``TorchTrainer``).  The ``TrainingArgs``
+    dataclass fields are converted to the keyword arguments that ``main()``
+    expects.
+    """
+    from mini_trainer.train import main as mt_main
+
+    kwargs = asdict(train_args)
+
+    # main() expects block_size as a top-level kwarg, not a nested dataclass
+    pretraining_config = kwargs.pop("pretraining_config", None)
+    kwargs["block_size"] = pretraining_config["block_size"] if pretraining_config else None
+
+    # main() receives lr_scheduler_kwargs as a JSON string from the CLI;
+    # when called directly we pass the same format for consistency.
+    lrsk = kwargs.get("lr_scheduler_kwargs")
+    kwargs["lr_scheduler_kwargs"] = json.dumps(lrsk) if lrsk else "{}"
+
+    # main() receives osft_target_patterns as a comma-separated string
+    otp = kwargs.get("osft_target_patterns")
+    kwargs["osft_target_patterns"] = ",".join(otp) if otp else None
+
+    return mt_main(**kwargs)
+
+
 def run_training(torch_args: TorchrunArgs, train_args: TrainingArgs) -> None:
     """
     Wrapper around the main training job that calls torchrun.
@@ -84,6 +115,15 @@ def run_training(torch_args: TorchrunArgs, train_args: TrainingArgs) -> None:
     # Ensure output directory exists
     output_path = Path(train_args.output_dir)
     output_path.mkdir(parents=True, exist_ok=True)
+
+    if dist.is_initialized():
+        logger.info(
+            "torch.distributed already initialised (rank=%d, world_size=%d) — "
+            "running training inline instead of via torchrun subprocess.",
+            dist.get_rank(),
+            dist.get_world_size(),
+        )
+        return _run_training_inline(train_args)
 
     # Build torchrun command
     train_script = Path(__file__).parent / "train.py"

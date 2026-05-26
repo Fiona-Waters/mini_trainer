@@ -123,7 +123,22 @@ def check_distributed_is_evenly_configured():
         )
 
 
+_distributed_owned = False
+
+
 def init_distributed_environment():
+    """Initialise ``torch.distributed`` and set the CUDA device.
+
+    If the process group is already initialised (e.g. by an external launcher
+    such as Ray Train's ``TorchTrainer``), the call is a no-op so that
+    ``main()`` can run safely inside a pre-initialised environment.
+    """
+    global _distributed_owned
+    if torch.distributed.is_initialized():
+        log_rank_0(
+            "torch.distributed already initialised — skipping init_process_group"
+        )
+        return
     local_rank = int(os.environ["LOCAL_RANK"])
     device = torch.device("cuda", local_rank)
     torch.distributed.init_process_group("nccl", timeout=timedelta(minutes=180), device_id=device)
@@ -131,6 +146,7 @@ def init_distributed_environment():
     # through `init_process_group`, but without setting this, FSDP2 will shard the
     # entire model onto the first GPU. I haven't yet figured out a solution to this.
     torch.cuda.set_device(local_rank)
+    _distributed_owned = True
     check_distributed_is_synchronized()
     check_distributed_is_evenly_configured()
     log_rank_0("✅ Torch distributed appears to be functioning correctly")
@@ -180,10 +196,10 @@ def get_model_class_from_config(model_path):
 
 
 def destroy_distributed_environment():
-    # wait for checkpoints to show up, once training is complete we tear it down
     dist.barrier()
     log_rank_0("Training complete 😀, tearing down distributed environment")
-    dist.destroy_process_group()
+    if _distributed_owned:
+        dist.destroy_process_group()
 
 
 def set_seed(seed: int):
